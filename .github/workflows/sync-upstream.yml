@@ -1,8 +1,10 @@
 # =====================================================================
 # 每周自动同步上游 pbs05/ponwrt 到本仓库（独立仓库，无 fork 一键同步）
 # - 每周一 11:23（北京时间）自动执行，也可手动触发
-# - 只做 fast-forward/merge，绝不 force push；有冲突时直接报错退出，
-#   留给人工处理（不会破坏任何东西）
+# - 只做 merge（必要时生成合并提交），绝不 force push
+# - 已知冲突自动处理：本仓库主动删除的文件（例如上游仍在维护的
+#   .github/workflows/release.yml）在上游被修改时，保留本仓库的删除；
+#   其他真实冲突仍直接报错退出，留给人工处理（不会破坏任何东西）
 # - 同步成功不会自动触发编译工作流（GITHUB_TOKEN 推送不触发 CI），
 #   同步后如需出新固件请手动 Run workflow
 # =====================================================================
@@ -47,7 +49,38 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge upstream/master --no-edit -m "chore: sync upstream pbs05/ponwrt"
+
+          # 暂停在合并状态，先处理已知类型的冲突；其他冲突仍然直接失败
+          git merge --no-commit --no-ff upstream/master -m "chore: sync upstream pbs05/ponwrt" || true
+
+          # 确认 merge 确实已经开始，避免把其他 git 错误误当成冲突
+          if ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            echo "::error::git merge did not start; aborting"
+            exit 1
+          fi
+
+          # 只自动解决“本地已删除、上游又修改”的 modify/delete 冲突：
+          # 保留本仓库的删除，避免重新引入不需要的上游文件。
+          while IFS= read -r entry; do
+            case "$entry" in
+              "DU "*)
+                conflict_path="${entry#???}"
+                echo "Keep local deletion: $conflict_path"
+                git rm -f -- "$conflict_path" >/dev/null
+                ;;
+            esac
+          done < <(git status --porcelain)
+
+          # 其他冲突（双方都修改、上游删除本地修改等）一律报错退出，交给人工处理
+          if ! git diff --quiet --diff-filter=U; then
+            echo "::error::Unresolved merge conflicts:"
+            git diff --name-only --diff-filter=U
+            git merge --abort || true
+            exit 1
+          fi
+
+          # 无冲突或已知冲突已处理完毕，提交合并结果
+          git commit --no-edit -m "chore: sync upstream pbs05/ponwrt"
 
       - name: Push to master
         if: steps.check.outputs.count != '0'
