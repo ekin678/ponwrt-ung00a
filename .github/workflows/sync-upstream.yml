@@ -1,5 +1,12 @@
 # =====================================================================
 # 每周自动同步上游 pbs05/ponwrt 到本仓库（独立仓库，无 fork 一键同步）
+# ── v2 完善（2026-12-25）───────────────────────────────────────────────
+# * git remote add 幂等化，避免 remote 已存在时直接失败
+# * DU 冲突解析改用 -z + -d '' + core.quotePath=false，正确处理空格/中文路径
+# * 合并后在 Step Summary 列出合入文件；若命中 build-ung00a.yml 的编译
+#   依赖锚点（an7581.mk / uboot-airoha / rust-package.mk / configs 等），
+#   输出 ::warning:: 提示手动 Run 编译，弥补 GITHUB_TOKEN 不触发 CI 的盲区
+# * 成功合并时 Summary 输出合并 sha 与文件清单（原来只有跳过时有输出）
 # - 每周一 11:23（北京时间）自动执行，也可手动触发
 # - 只做 merge（必要时生成合并提交），绝不 force push
 # - 已知冲突自动处理：本仓库主动删除的文件（例如上游仍在维护的
@@ -34,7 +41,8 @@ jobs:
 
       - name: Fetch upstream commits
         run: |
-          git remote add upstream https://github.com/pbs05/ponwrt.git
+          git remote add upstream https://github.com/pbs05/ponwrt.git 2>/dev/null || \
+            git remote set-url upstream https://github.com/pbs05/ponwrt.git
           git fetch upstream master --no-tags --filter=blob:none
 
       - name: Count new upstream commits
@@ -46,9 +54,12 @@ jobs:
 
       - name: Merge upstream/master
         if: steps.check.outputs.count != '0'
+        env:
+          COUNT: ${{ steps.check.outputs.count }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          BASE=$(git rev-parse HEAD)
 
           # 暂停在合并状态，先处理已知类型的冲突；其他冲突仍然直接失败
           git merge --no-commit --no-ff upstream/master -m "chore: sync upstream pbs05/ponwrt" || true
@@ -61,7 +72,8 @@ jobs:
 
           # 只自动解决“本地已删除、上游又修改”的 modify/delete 冲突：
           # 保留本仓库的删除，避免重新引入不需要的上游文件。
-          while IFS= read -r entry; do
+          # -z 以 NUL 分隔 + core.quotePath=false，避免路径含空格/中文被转义
+          while IFS= read -r -d '' entry; do
             case "$entry" in
               "DU "*)
                 conflict_path="${entry#???}"
@@ -69,7 +81,7 @@ jobs:
                 git rm -f -- "$conflict_path" >/dev/null
                 ;;
             esac
-          done < <(git status --porcelain)
+          done < <(git -c core.quotePath=false status --porcelain -z)
 
           # 其他冲突（双方都修改、上游删除本地修改等）一律报错退出，交给人工处理
           if ! git diff --quiet --diff-filter=U; then
@@ -82,6 +94,32 @@ jobs:
           # 无冲突或已知冲突已处理完毕，提交合并结果
           git commit --no-edit -m "chore: sync upstream pbs05/ponwrt"
 
+          # 列出本次合入的文件；命中编译工作流依赖的锚点时提示手动验证
+          echo "==== merged files ===="
+          git diff --name-only "$BASE" HEAD
+          WATCH_RE='(^|/)(include/rust-package\.mk|include/rust-values\.mk|target/linux/airoha/image/an7581\.mk|package/boot/uboot-airoha/Makefile|package/boot/arm-trusted-firmware-airoha/Makefile|configs/an7581\.config|feeds\.conf\.default)$'
+          hits=$(git diff --name-only "$BASE" HEAD | grep -E "$WATCH_RE" || true)
+          {
+            echo "### 同步结果"
+            echo "- 上游新提交数：$COUNT"
+            echo "- 合并提交：\`$(git rev-parse --short HEAD)\`"
+            echo ""
+            echo "#### 合入文件"
+            echo '```'
+            git diff --name-only "$BASE" HEAD
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$hits" ]; then
+            echo "::warning::上游改动了 build-ung00a.yml 依赖的关键文件，请手动 Run 'Build PonWrt UNG00A' 验证编译"
+            {
+              echo ""
+              echo "> **需要手动验证**：以上包含 \`build-ung00a.yml\` 依赖的关键文件，请手动 Run \`Build PonWrt UNG00A\` 确认编译仍通过。"
+              echo '```'
+              printf '%s\n' "$hits"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Push to master
         if: steps.check.outputs.count != '0'
         run: |
@@ -89,7 +127,12 @@ jobs:
 
       - name: Summary
         if: always()
+        env:
+          COUNT: ${{ steps.check.outputs.count }}
         run: |
-          if [ "${{ steps.check.outputs.count }}" = "0" ]; then
+          if [ "$COUNT" = "0" ]; then
             echo "上游无新提交，本次跳过"
+            echo "上游无新提交，本次跳过" >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${{ job.status }}" = "success" ]; then
+            echo "同步完成，合入 $COUNT 个上游提交；详情见上方 Merge 步骤摘要"
           fi
