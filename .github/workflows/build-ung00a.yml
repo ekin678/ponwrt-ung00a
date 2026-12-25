@@ -103,24 +103,133 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      # ── Rust 框架迁移：pon_userspace 的两个 Makefile 仍写旧式 rust/host 接口 ──
-      # 主干已迁到 include/rust-package.mk + rust-values.mk，packages feed 的
-      # lang/rust 已移除；不迁移会在 feeds update 与 make 阶段报 "No feed for rust"。
+      # ── Rust 框架迁移：彻底适配 pon_userspace 的两个 Makefile ──
+      # 主干已把 Rust 框架迁到 include/rust-package.mk + rust-values.mk，
+      # packages feed 的 lang/rust 已移除。旧 Makefile 与新框架有 4 处不兼容：
+      #   1) include 指向已不存在的 feeds/packages/lang/rust/rust-package.mk
+      #   2) PKG_BUILD_DEPENDS:=rust/host（新框架由 RUST_PKG_BUILD_DEPENDS 接管）
+      #   3) DEPENDS 用 $(RUST_ARCH_DEPENDS)，应为 $(RUST_PKG_DEPENDS)
+      #   4) 新框架 Build/Compile 强制 --offline 且要求 vendor tarball，而这两个
+      #      包源码随 feed 以 ./src 提供、无 vendor，airoha-pon-daemons 还依赖
+      #      aes/cmac 等外部 crate；故覆盖 CARGO_PKG_ARGS:=--locked 关闭 --offline，
+      #      让 cargo 按 Cargo.lock 联网精确拉取 crates（CI 有外网）。
+      # 完整重写两个 Makefile（幂等），保留原 Build/Prepare、install、conffiles 等业务逻辑。
       - name: Patch PON userspace Makefile for new Rust framework
         run: |
           set -euo pipefail
+          cat > feeds/pon_userspace/airoha-ponctl/Makefile <<'EOF'
+          # SPDX-License-Identifier: GPL-2.0-only
+
+          include $(TOPDIR)/rules.mk
+
+          PKG_NAME:=airoha-ponctl
+          PKG_VERSION:=0.2.0
+          PKG_RELEASE:=1
+          PKG_URL:=https://github.com/pbs05/openwrt-pon-userspace/tree/main/airoha-ponctl
+
+          PKG_LICENSE:=GPL-2.0-only
+          PKG_BUILD_PARALLEL:=1
+
+          include $(INCLUDE_DIR)/package.mk
+          include $(INCLUDE_DIR)/rust-package.mk
+
+          # 源码随 feed 以 ./src 提供，无 vendor tarball；关闭 --offline，
+          # 保留 --locked 让 cargo 按 Cargo.lock 精确拉取 crates。
+          CARGO_PKG_ARGS:=--locked
+
+          define Package/airoha-ponctl
+            SECTION:=net
+            CATEGORY:=Network
+            SUBMENU:=PON
+            TITLE:=Airoha PON control utility
+            DEPENDS:=$(RUST_PKG_DEPENDS) +kmod-airoha-xpon
+          endef
+
+          define Package/airoha-ponctl/description
+           Configures PON mode, identity, status and data paths.
+          endef
+
+          define Package/airoha-ponctl/conffiles
+          /etc/config/pon
+          endef
+
+          define Build/Prepare
+          	mkdir -p $(PKG_BUILD_DIR)
+          	$(CP) ./src/Cargo.toml ./src/Cargo.lock $(PKG_BUILD_DIR)/
+          	$(CP) ./src/src $(PKG_BUILD_DIR)/
+          endef
+
+          define Package/airoha-ponctl/install
+          	$(INSTALL_DIR) $(1)/usr/sbin
+          	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/ponctl $(1)/usr/sbin/
+          	$(INSTALL_DIR) $(1)/etc/config
+          	$(INSTALL_CONF) ./files/pon.config $(1)/etc/config/pon
+          	chmod 0600 $(1)/etc/config/pon
+          	$(INSTALL_DIR) $(1)/etc/init.d
+          	$(INSTALL_BIN) ./files/pon.init $(1)/etc/init.d/pon
+          endef
+
+          $(eval $(call BuildPackage,airoha-ponctl))
+          EOF
+          cat > feeds/pon_userspace/airoha-pon-daemons/Makefile <<'EOF'
+          # SPDX-License-Identifier: GPL-2.0-only
+
+          include $(TOPDIR)/rules.mk
+
+          PKG_NAME:=airoha-pon-daemons
+          PKG_VERSION:=0.3.0
+          PKG_RELEASE:=5
+          PKG_URL:=https://github.com/pbs05/openwrt-pon-userspace/tree/main/airoha-pon-daemons
+
+          PKG_LICENSE:=GPL-2.0-only
+          PKG_LICENSE_FILES:=LICENSE
+          PKG_BUILD_PARALLEL:=1
+
+          include $(INCLUDE_DIR)/package.mk
+          include $(INCLUDE_DIR)/rust-package.mk
+
+          # 源码随 feed 以 ./src 提供，无 vendor tarball；关闭 --offline，
+          # 保留 --locked 让 cargo 按 Cargo.lock 精确拉取 aes/cmac 等 crates。
+          CARGO_PKG_ARGS:=--locked
+
+          define Package/airoha-pond
+            SECTION:=net
+            CATEGORY:=Network
+            SUBMENU:=PON
+            TITLE:=Airoha OMCI and OAM agent
+            DEPENDS:=$(RUST_PKG_DEPENDS) +kmod-airoha-xpon +ip-full
+          endef
+
+          define Package/airoha-pond/description
+           OMCI and OAM protocol agent for Airoha PON interfaces.
+          endef
+
+          define Build/Prepare
+          	mkdir -p $(PKG_BUILD_DIR)
+          	$(CP) ./src/Cargo.toml ./src/Cargo.lock ./src/LICENSE $(PKG_BUILD_DIR)/
+          	$(CP) ./src/src $(PKG_BUILD_DIR)/
+          endef
+
+          define Package/airoha-pond/install
+          	$(INSTALL_DIR) $(1)/usr/sbin
+          	$(INSTALL_BIN) $(PKG_INSTALL_DIR)/bin/airoha-pond $(1)/usr/sbin/
+          	$(INSTALL_DIR) $(1)/usr/bin
+          	$(LN) /usr/sbin/airoha-pond $(1)/usr/bin/pondctl
+          	$(INSTALL_DIR) $(1)/etc/init.d
+          	$(INSTALL_BIN) ./files/airoha-pond.init $(1)/etc/init.d/airoha-pond
+          endef
+
+          $(eval $(call BuildPackage,airoha-pond))
+          EOF
           for mk in feeds/pon_userspace/airoha-ponctl/Makefile \
                     feeds/pon_userspace/airoha-pon-daemons/Makefile; do
-            [ -f "$mk" ] || { echo "ERROR: $mk 不存在"; exit 1; }
-            sed -i \
-              -e 's|include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk|include $(INCLUDE_DIR)/rust-package.mk|' \
-              -e 's|^PKG_BUILD_DEPENDS:=rust/host|PKG_BUILD_DEPENDS:=|' "$mk"
-            grep -q 'include $(INCLUDE_DIR)/rust-package.mk' "$mk" || {
-              echo "ERROR: $mk 未迁到新 rust-package.mk"; exit 1; }
-            if grep -q '^PKG_BUILD_DEPENDS:=rust/host' "$mk"; then
-              echo "ERROR: $mk 仍依赖已移除的 rust/host"; exit 1
+            grep -q 'include $(INCLUDE_DIR)/rust-package.mk' "$mk" || { echo "ERROR: $mk 缺新 rust-package.mk"; exit 1; }
+            grep -q 'CARGO_PKG_ARGS:=--locked' "$mk" || { echo "ERROR: $mk 缺 CARGO_PKG_ARGS"; exit 1; }
+            grep -q 'DEPENDS:=$(RUST_PKG_DEPENDS)' "$mk" || { echo "ERROR: $mk 缺 RUST_PKG_DEPENDS"; exit 1; }
+            if grep -qE 'rust/host|feeds/packages/lang/rust|RUST_ARCH_DEPENDS|RustBinPackage' "$mk"; then
+              echo "ERROR: $mk 仍残留旧接口"; grep -nE 'rust/host|feeds/packages/lang/rust|RUST_ARCH_DEPENDS|RustBinPackage' "$mk"; exit 1
             fi
-            echo "patched: $mk"
+            echo "adapted: $mk"
           done
 
       # ── 引导组件补丁：只在需要的设备块里追加 ung00a，幂等、按语义匹配 ──
